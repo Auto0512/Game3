@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tetris-like (vanilla JS, 1-file)</title>
+<style>
+  :root{ --unit:28px; }
+  html,body{height:100%;margin:0;background:#0f1220;color:#e9eef6;font-family:system-ui, -apple-system, Segoe UI, Roboto, sans-serif}
+  .wrap{display:flex;align-items:center;justify-content:center;gap:18px; padding:18px}
+  .panel{background:#12162b;border:1px solid #232a4a;border-radius:12px;padding:12px}
+  #stage{ position:relative; }
+  #board{box-shadow:0 0 0 2px #232a4a inset;border-radius:10px;background:linear-gradient(#0f1428,#0b1022)}
+  h1{font-size:18px;margin:0 0 8px 0;color:#b5c6ff}
+  .stat{display:flex;gap:10px;flex-wrap:wrap}
+  .pill{padding:6px 10px;border:1px solid #2a335f;border-radius:999px;background:#0f1430}
+  .btn{cursor:pointer}
+  canvas{display:block}
+  #msg{
+    position:absolute; inset:0; display:flex; align-items:center; justify-content:center; flex-direction:column;
+    background:#00000066; text-align:center; gap:10px; border-radius:10px;
+  }
+  #msg.hidden{display:none}
+  .tiny{opacity:.85;font-size:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="stage" class="panel">
+    <canvas id="board" width="280" height="560" aria-label="tetris board"></canvas>
+    <div id="msg" class=""><h2 style="margin:6px 0">Tetris-like</h2>
+      <div class="tiny">←→移動 / ↓ドロップ / Z左回転 / X・↑右回転 / スペース：ハードドロップ / C or Shift：ホールド / P：一時停止 / R：再開</div>
+      <button id="startBtn" class="pill btn">スタート</button>
+    </div>
+  </div>
+  <div class="panel">
+    <h1>NEXT</h1>
+    <canvas id="next" width="120" height="240"></canvas>
+    <h1>HOLD</h1>
+    <canvas id="hold" width="120" height="80"></canvas>
+    <h1>STATS</h1>
+    <div class="stat">
+      <div class="pill">SCORE: <span id="sc">0</span></div>
+      <div class="pill">LINES: <span id="ln">0</span></div>
+      <div class="pill">LEVEL: <span id="lv">1</span></div>
+      <div class="pill">APM: <span id="apm">0</span></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  // ====== Config ======
+  const COLS = 10, ROWS = 20, SIZE = 28;
+  const GRAV_TABLE = [0, 1000, 800, 650, 520, 430, 360, 300, 260, 220, 190, 160, 140, 120, 100, 85, 75, 65, 55, 45, 38]; // ms per cell
+  const SCORE = { single:100, double:300, triple:500, tetris:800, soft:1, hard:2 };
+  const COLORS = {
+    I:"#00d0d4", O:"#f5d646", T:"#b96bff", S:"#79d95f", Z:"#ff6b6b", J:"#4fa3ff", L:"#ffa24f", GHOST:"#ffffff33", GRID:"#1c2346"
+  };
+
+  // Tetromino shapes in SRS spawn orientation
+  const SHAPES = {
+    I: [[0,1],[1,1],[2,1],[3,1]],
+    O: [[1,0],[2,0],[1,1],[2,1]],
+    T: [[1,0],[0,1],[1,1],[2,1]],
+    S: [[1,0],[2,0],[0,1],[1,1]],
+    Z: [[0,0],[1,0],[1,1],[2,1]],
+    J: [[0,0],[0,1],[1,1],[2,1]],
+    L: [[2,0],[0,1],[1,1],[2,1]],
+  };
+  const ORDER = ["I","O","T","S","Z","J","L"];
+
+  // Wall kick data (SRS-lite)
+  const KICKS = {
+    normal: {
+      "0>1":[[0,0],[-1,0],[-1,-1],[0,2],[-1,2]],
+      "1>0":[[0,0],[1,0],[1,1],[0,-2],[1,-2]],
+      "1>2":[[0,0],[1,0],[1,1],[0,-2],[1,-2]],
+      "2>1":[[0,0],[-1,0],[-1,-1],[0,2],[-1,2]],
+      "2>3":[[0,0],[1,0],[1,-1],[0,2],[1,2]],
+      "3>2":[[0,0],[-1,0],[-1,1],[0,-2],[-1,-2]],
+      "3>0":[[0,0],[-1,0],[-1,1],[0,-2],[-1,-2]],
+      "0>3":[[0,0],[1,0],[1,-1],[0,2],[1,2]],
+    },
+    I: {
+      "0>1":[[0,0],[-2,0],[1,0],[-2,1],[1,-2]],
+      "1>0":[[0,0],[2,0],[-1,0],[2,-1],[-1,2]],
+      "1>2":[[0,0],[-1,0],[2,0],[-1,-2],[2,1]],
+      "2>1":[[0,0],[1,0],[-2,0],[1,2],[-2,-1]],
+      "2>3":[[0,0],[2,0],[-1,0],[2,-1],[-1,2]],
+      "3>2":[[0,0],[-2,0],[1,0],[-2,1],[1,-2]],
+      "3>0":[[0,0],[1,0],[-2,0],[1,2],[-2,-1]],
+      "0>3":[[0,0],[-1,0],[2,0],[-1,-2],[2,1]],
+    }
+  };
+
+  // ====== State ======
+  const board = createMatrix(COLS, ROWS, 0);
+  let bag = [], queue = [];
+  let hold = null, usedHold = false;
+  let cur = null; // {type, x, y, r, cells}
+  let score = 0, lines = 0, level = 1, gravity = GRAV_TABLE[1], dropTimer = 0;
+  let running = false, paused = false, over = false;
+  let actions = 0, startTime = 0;
+
+  // ====== Canvas ======
+  const cvs = document.getElementById('board'), ctx = cvs.getContext('2d');
+  const cNext = document.getElementById('next'), nctx = cNext.getContext('2d');
+  const cHold = document.getElementById('hold'), hctx = cHold.getContext('2d');
+  const startBtn = document.getElementById('startBtn');
+  const msg = document.getElementById('msg');
+  const scEl = document.getElementById('sc'), lnEl = document.getElementById('ln'), lvEl = document.getElementById('lv'), apmEl = document.getElementById('apm');
+
+  // ====== Helpers ======
+  function createMatrix(w,h,val=0){ return Array.from({length:h},()=>Array(w).fill(val)); }
+  function clone(o){ return JSON.parse(JSON.stringify(o)); }
+  function bag7(){
+    const arr = ORDER.slice();
+    for(let i=arr.length-1;i>0;i--){ const j=(Math.random()* (i+1))|0; [arr[i],arr[j]]=[arr[j],arr[i]]; }
+    return arr;
+  }
+  function ensureQueue(n=5){
+    while(queue.length<n){ if(!bag.length) bag = bag7(); queue.push(bag.shift()); }
+  }
+  function piece(type){ return {type, x:3, y:0, r:0, cells: SHAPES[type].map(p=>p.slice())}; }
+  function rotateCells(cells, r){ // 0,1,2,3
+    // rotate around origin (min x,y at spawn); SRS uses piece origin; good enough for mini
+    const rot = r%4;
+    let out = cells.map(([x,y])=>[x,y]);
+    for(let i=0;i<rot;i++) out = out.map(([x,y])=>[y, -x]);
+    // normalize to keep min x,y >= 0 for preview drawing (board uses x/y absolute anyway)
+    return out;
+  }
+  function eachBlock(p, fn){
+    const cells = rotateCells(p.cells, p.r);
+    for(const [cx,cy] of cells){
+      const x = p.x + cx, y = p.y + cy;
+      fn(x,y);
+    }
+  }
+  function valid(p){
+    let ok = true;
+    eachBlock(p, (x,y)=>{
+      if (x<0 || x>=COLS || y>=ROWS) { ok = false; return; }
+      if (y>=0 && board[y][x]) { ok = false; }
+    });
+    return ok;
+  }
+  function setPiece(p, val){
+    eachBlock(p, (x,y)=>{ if (y>=0) board[y][x] = val ? p.type : 0; });
+  }
+  function hardDropDistance(p){
+    let d=0, test=clone(p);
+    while(true){ test.y++; if (!valid(test)) break; d++; }
+    return d;
+  }
+
+  // ====== Game flow ======
+  function spawn(){
+    ensureQueue();
+    cur = piece(queue.shift());
+    usedHold = false;
+    cur.y = -2; // spawn above
+    if (!valid(cur)) return gameOver();
+    ensureQueue();
+  }
+  function holdSwap(){
+    if (usedHold) return; usedHold = true;
+    if (!hold){ hold
